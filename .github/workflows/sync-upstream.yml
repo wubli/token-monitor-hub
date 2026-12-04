@@ -10,6 +10,7 @@ on:
 
 permissions:
   contents: write
+  pull-requests: write
 
 jobs:
   sync:
@@ -35,46 +36,105 @@ jobs:
       - name: Checkout hub repo
         if: steps.tz.outputs.run == 'true'
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Fetch upstream worker directory
         if: steps.tz.outputs.run == 'true'
+        id: upstream
         run: |
           git clone --depth 1 --filter=blob:none --sparse \
             https://github.com/Javis603/token-monitor.git /tmp/upstream
           git -C /tmp/upstream sparse-checkout set worker
 
-      - name: Sync worker files
+          local_ver=$(python3 -c "import json; print(json.load(open('package.json'))['version'])")
+          upstream_ver=$(python3 -c "import json; print(json.load(open('/tmp/upstream/worker/package.json'))['version'])")
+          upstream_sha=$(git -C /tmp/upstream rev-parse --short HEAD)
+
+          echo "local_ver=$local_ver" >> "$GITHUB_OUTPUT"
+          echo "upstream_ver=$upstream_ver" >> "$GITHUB_OUTPUT"
+          echo "upstream_sha=$upstream_sha" >> "$GITHUB_OUTPUT"
+
+      - name: Sync worker files and open or update PR
         if: steps.tz.outputs.run == 'true'
-        id: sync
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LOCAL_VER: ${{ steps.upstream.outputs.local_ver }}
+          UPSTREAM_VER: ${{ steps.upstream.outputs.upstream_ver }}
+          UPSTREAM_SHA: ${{ steps.upstream.outputs.upstream_sha }}
         run: |
+          BRANCH="chore/sync-upstream-worker"
+
           rsync -a --delete \
             --exclude='.git' \
             --exclude='.github' \
             --exclude='.agents' \
             --exclude='.mcp.json' \
             /tmp/upstream/worker/ ./
-          if [ -n "$(git status --porcelain)" ]; then
-            echo "changed=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "changed=false" >> "$GITHUB_OUTPUT"
+
+          if [ -z "$(git status --porcelain)" ]; then
+            echo "No upstream worker changes compared to master."
+            open_pr=$(gh pr list --head "$BRANCH" --state open --json number --jq '.[0].number // empty')
+            if [ -n "$open_pr" ]; then
+              gh pr close "$open_pr" --comment "Closing: \`master\` is already up to date with upstream \`v${UPSTREAM_VER}\` (\`${UPSTREAM_SHA}\`)."
+            fi
+            exit 0
           fi
 
-      - name: Commit and push if changed
-        if: steps.tz.outputs.run == 'true' && steps.sync.outputs.changed == 'true'
-        run: |
+          if [ "$LOCAL_VER" != "$UPSTREAM_VER" ]; then
+            PR_TITLE="chore(deps): update token-monitor-hub from v${LOCAL_VER} to v${UPSTREAM_VER}"
+          else
+            PR_TITLE="chore: sync upstream worker v${UPSTREAM_VER} (${UPSTREAM_SHA})"
+          fi
+
+          git checkout -B "$BRANCH"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add -A
-          git commit -m "chore: sync upstream worker"
-          git push
+          git commit -m "$PR_TITLE"
 
-      - name: Trigger Cloudflare Workers Build
-        if: steps.tz.outputs.run == 'true' && steps.sync.outputs.changed == 'true'
-        env:
-          CLOUDFLARE_DEPLOY_HOOK_URL: ${{ secrets.CLOUDFLARE_DEPLOY_HOOK_URL }}
-        run: |
-          if [ -z "$CLOUDFLARE_DEPLOY_HOOK_URL" ]; then
-            echo "::error::CLOUDFLARE_DEPLOY_HOOK_URL repository secret is not set. Add it in Settings -> Secrets and variables -> Actions."
-            exit 1
+          DIFF_STAT=$(git diff --stat master..HEAD)
+          PR_BODY=$(DIFF_STAT="$DIFF_STAT" python3 -c '
+          import os, textwrap
+          template = textwrap.dedent("""\
+              Syncs `worker/` from [`Javis603/token-monitor`](https://github.com/Javis603/token-monitor/tree/{upstream_sha}/worker).
+
+              - **Current version:** `v{local_ver}`
+              - **Upstream version:** `v{upstream_ver}` (`{upstream_sha}`)
+
+              <details>
+              <summary>Changed files</summary>
+
+              ```text
+              {diff_stat}
+              ```
+
+              </details>
+
+              Merging this pull request into `master` will trigger Cloudflare Workers Builds automatically.
+          """)
+          print(template.format(
+              diff_stat=os.environ["DIFF_STAT"],
+              local_ver=os.environ["LOCAL_VER"],
+              upstream_ver=os.environ["UPSTREAM_VER"],
+              upstream_sha=os.environ["UPSTREAM_SHA"],
+          ))
+          ')
+
+          open_pr=$(gh pr list --head "$BRANCH" --state open --json number --jq '.[0].number // empty')
+
+          if git ls-remote --exit-code --heads origin "$BRANCH" >/dev/null 2>&1; then
+            git fetch origin "$BRANCH"
+            if [ "$(git rev-parse 'HEAD^{tree}')" = "$(git rev-parse "origin/${BRANCH}^{tree}")" ] && [ -n "$open_pr" ]; then
+              echo "PR #${open_pr} already matches the latest upstream worker state."
+              exit 0
+            fi
           fi
-          curl -fsS -X POST "$CLOUDFLARE_DEPLOY_HOOK_URL"
+
+          git push --force-with-lease origin "$BRANCH"
+
+          if [ -n "$open_pr" ]; then
+            gh pr edit "$open_pr" --title "$PR_TITLE" --body "$PR_BODY"
+          else
+            gh pr create --base master --head "$BRANCH" --title "$PR_TITLE" --body "$PR_BODY"
+          fi
