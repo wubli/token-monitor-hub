@@ -1,0 +1,80 @@
+name: Sync Upstream Worker
+
+on:
+  schedule:
+    # 17:30 Atlantic/Canary is 17:30 UTC in winter (WET, UTC+0)
+    # and 16:30 UTC in summer (WEST, UTC+1).
+    - cron: '30 16 * * *'
+    - cron: '30 17 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check Atlantic/Canary schedule window
+        id: tz
+        run: |
+          if [ "${{ github.event_name }}" != "schedule" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          zone=$(TZ=Atlantic/Canary date +%Z)
+          sched="${{ github.event.schedule }}"
+          if { [ "$sched" = "30 16 * * *" ] && [ "$zone" = "WEST" ]; } || \
+             { [ "$sched" = "30 17 * * *" ] && [ "$zone" = "WET" ]; }; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Skipping schedule '$sched' (Atlantic/Canary is currently $zone)"
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout hub repo
+        if: steps.tz.outputs.run == 'true'
+        uses: actions/checkout@v4
+
+      - name: Fetch upstream worker directory
+        if: steps.tz.outputs.run == 'true'
+        run: |
+          git clone --depth 1 --filter=blob:none --sparse \
+            https://github.com/Javis603/token-monitor.git /tmp/upstream
+          git -C /tmp/upstream sparse-checkout set worker
+
+      - name: Sync worker files
+        if: steps.tz.outputs.run == 'true'
+        id: sync
+        run: |
+          rsync -a --delete \
+            --exclude='.git' \
+            --exclude='.github' \
+            --exclude='.agents' \
+            --exclude='.mcp.json' \
+            /tmp/upstream/worker/ ./
+          if [ -n "$(git status --porcelain)" ]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Commit and push if changed
+        if: steps.tz.outputs.run == 'true' && steps.sync.outputs.changed == 'true'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "chore: sync upstream worker"
+          git push
+
+      - name: Trigger Cloudflare Workers Build
+        if: steps.tz.outputs.run == 'true' && steps.sync.outputs.changed == 'true'
+        env:
+          CLOUDFLARE_DEPLOY_HOOK_URL: ${{ secrets.CLOUDFLARE_DEPLOY_HOOK_URL }}
+        run: |
+          if [ -z "$CLOUDFLARE_DEPLOY_HOOK_URL" ]; then
+            echo "::error::CLOUDFLARE_DEPLOY_HOOK_URL repository secret is not set. Add it in Settings -> Secrets and variables -> Actions."
+            exit 1
+          fi
+          curl -fsS -X POST "$CLOUDFLARE_DEPLOY_HOOK_URL"
