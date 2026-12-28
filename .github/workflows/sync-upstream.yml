@@ -65,11 +65,13 @@ jobs:
         run: |
           BRANCH="chore/sync-upstream-worker"
 
+          # Keep this deployment's Wrangler config, including its preview bindings.
           rsync -a --delete \
             --exclude='.git' \
             --exclude='.github' \
             --exclude='.agents' \
             --exclude='.mcp.json' \
+            --exclude='/wrangler.toml' \
             /tmp/upstream/worker/ ./
 
           if [ -z "$(git status --porcelain)" ]; then
