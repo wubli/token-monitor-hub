@@ -20,3 +20,13 @@ STALE_AFTER_MS = "600000"
 # Set the shared secret with:
 #   wrangler secret put TOKEN_MONITOR_SECRET
 # Required for all private data routes.
+
+# Match the dashboard's Previews Base settings without changing production.
+[previews.vars]
+STALE_AFTER_MS = "600000"
+TOKEN_MONITOR_SYNC_SESSION_TITLES = "true"
+
+# Each preview gets its own HubDO namespace using the migration above.
+[[previews.durable_objects.bindings]]
+name = "HUB"
+class_name = "HubDO"
